@@ -410,10 +410,23 @@ func TestChatMessageUnmarshalMessageLevelCacheControl(t *testing.T) {
 // BenchmarkChatMessageUnmarshalAssistant measures decoding an assistant reply message, the
 // common shape without Azure's context and the On Your Data shape with it. Only the latter
 // copies the raw context.
+//
+// The two reasoning_details rows measure the replay fold on the shape a client sends back
+// after reading a Bifrost response. Every row pays for the fold's two pointer checks; the
+// details rows also pay for the scan of the array, and "details_rejected_by_type" is the
+// expensive end of it, since rejecting on Type means reading every entry rather than
+// returning at the first plaintext one.
 func BenchmarkChatMessageUnmarshalAssistant(b *testing.B) {
 	plain := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","refusal":null}`)
 	withContext := []byte(`{"role":"assistant","content":"Bifrost routes requests [doc1].","context":{"citations":[{"content":"Bifrost routes requests across providers.","title":"overview.md","url":"https://example.com/overview.md"}],"intent":"[\"what does bifrost do\"]"}}`)
-	for name, data := range map[string][]byte{"plain": plain, "with_context": withContext} {
+	detailsRejected := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAAExampleOpaqueBlob"},{"index":1,"type":"reasoning.summary","summary":"a derived digest of the turn"}]}`)
+	detailsText := []byte(`{"role":"assistant","content":"Bifrost routes requests across providers.","reasoning_details":[{"index":0,"type":"reasoning.text","text":"Working through the escape counts night by night."}]}`)
+	for name, data := range map[string][]byte{
+		"plain":                    plain,
+		"with_context":             withContext,
+		"details_rejected_by_type": detailsRejected,
+		"details_text_folded":      detailsText,
+	} {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
@@ -477,6 +490,63 @@ func BenchmarkChatStreamDeltaToolCallMarshal(b *testing.B) {
 		if _, err := Marshal(delta); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkChatStreamDeltaUnmarshal measures decoding one upstream stream chunk, which is
+// the shape that reaches the client as a thinking_delta once the fold has put the text on
+// Reasoning. "content_only" is the common case and pays nothing for the fold beyond the two
+// pointer checks; the reasoning rows pay for the scan of the details array, and
+// "details_opaque" is the expensive end of it, since rejecting on Type means reading every
+// entry rather than returning at the first plaintext one.
+func BenchmarkChatStreamDeltaUnmarshal(b *testing.B) {
+	for name, data := range map[string][]byte{
+		"content_only":   []byte(`{"role":"assistant","content":"Bifrost routes requests across providers."}`),
+		"reasoning_text": []byte(`{"reasoning_content":"Working through the escape counts."}`),
+		"details_text":   []byte(`{"reasoning_details":[{"index":0,"type":"reasoning.text","text":"Working through the escape counts night by night."}]}`),
+		"details_opaque": []byte(`{"reasoning_details":[{"index":0,"type":"reasoning.encrypted","data":"gAAAAExampleOpaqueBlob"},{"index":1,"type":"reasoning.summary","summary":"a derived digest"}]}`),
+	} {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var delta ChatStreamResponseChoiceDelta
+				if err := Unmarshal(data, &delta); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestResponsesUsageZeroCostSurvivesRoundTrip(t *testing.T) {
+	var u ResponsesResponseUsage
+	if err := Unmarshal([]byte(`{"input_tokens":3,"output_tokens":1,"total_tokens":4,"cost":0}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Marshal(&u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), `"cost":{"total_cost":0}`) {
+		t.Fatalf("zero cost lost on the responses usage: %s", out)
+	}
+}
+
+func BenchmarkBifrostLLMUsageMarshalCost(b *testing.B) {
+	cases := map[string]*BifrostLLMUsage{
+		"zero":  {PromptTokens: 1200, CompletionTokens: 300, TotalTokens: 1500, Cost: &BifrostCost{}},
+		"total": {PromptTokens: 1200, CompletionTokens: 300, TotalTokens: 1500, Cost: &BifrostCost{TotalCost: 0.0042}},
+		"split": {PromptTokens: 1200, CompletionTokens: 300, TotalTokens: 1500, Cost: &BifrostCost{InputCost: 0.003, OutputCost: 0.0012, TotalCost: 0.0042}},
+	}
+	for name, u := range cases {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := Marshal(u); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
