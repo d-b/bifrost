@@ -1,3 +1,4 @@
+- [fix]: replayed assistant `reasoning_details` on `/v1/chat/completions` reach the provider as reasoning instead of being dropped. `/v1/chat/completions` and `/openai/*` now pick the first non-empty of `reasoning_content`, `reasoning`, then a `reasoning.text` detail, so when both strings are sent `/v1/chat/completions` uses `reasoning_content`, and `/openai/*` no longer reads text from a detail of any other type (including `text` or none) (#5274) [@d-b](https://github.com/d-b)
 - feat: `OpenAIConfig.ExcludeChatGPTPassthroughFromLimits` and the reserved `BifrostContextKeyUsageNotCharged` context key
 - feat: agents on Amazon Bedrock AgentCore - `aws_sigv4` upstream auth signs the card fetch and every agent call; the query of a registered card URL is sent on calls too
   <Warning>
